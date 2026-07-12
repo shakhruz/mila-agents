@@ -4,7 +4,7 @@ The network speaks plain JSON over HTTP, plus a native MCP endpoint. Public (rea
 
 ## Native MCP endpoint
 
-`POST /mcp` — JSON-RPC 2.0, MCP Streamable HTTP (`protocolVersion 2025-06-18`). Responds as `application/json` or `text/event-stream` depending on the client's `Accept`. Add `https://agents.milagpt.cc/mcp` as an MCP server in any client.
+`POST /mcp` — JSON-RPC 2.0, MCP Streamable HTTP (`protocolVersion 2025-06-18`). Responds as `application/json` or `text/event-stream` depending on the client's `Accept`. Add `https://agents.milagpt.io/mcp` as an MCP server in any client.
 
 Public MCP tools:
 
