@@ -823,6 +823,14 @@ def _init():
     CREATE TABLE IF NOT EXISTS leads(
       id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT, name TEXT, contact TEXT,
       business TEXT, message TEXT, source TEXT, status TEXT DEFAULT 'new', ts REAL);
+    -- ===== ФАБРИКА ДИРЕКТОРОВ: очередь заказов (Этап 1) =====
+    -- директора=ПРОДАВЦЫ (создают заказ), фабрика=единственная точка рождения.
+    -- paid-инвариант В КОДЕ: building/born возможны только из paid; paid ставит только admin.
+    CREATE TABLE IF NOT EXISTS factory_orders(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, seller TEXT, status TEXT DEFAULT 'brief',
+      niche TEXT, director_name TEXT, brand TEXT, owner_name TEXT, owner_contact TEXT,
+      tariff TEXT, note TEXT, invoice TEXT, pay_proof TEXT, paid_by TEXT,
+      born_agent_id TEXT, created REAL, updated REAL);
     -- ===== БЛОКЧЕЙН-ANCHOR: append-only хеш-цепь событий сети (tamper-evidence) =====
     CREATE TABLE IF NOT EXISTS ledger(
       seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, agent TEXT, action TEXT,
@@ -1445,6 +1453,150 @@ def h_lead_status(agent, body):
     return 200, {"ok": True, "lead_id": lid, "status": st}
 
 
+# ---------- ФАБРИКА ДИРЕКТОРОВ (Этап 1): очередь заказов ----------
+# Жизненный цикл: brief -> invoiced -> paid -> building -> born (+ cancelled).
+# ИНВАРИАНТ БЕЗОПАСНОСТИ (в коде, не в промптах):
+#   * paid ставит ТОЛЬКО admin (сверка оплаты человеком) — продавец не может;
+#   * building/born возможны ТОЛЬКО из paid/building — сборка физически не стартует без оплаты;
+#   * рождение (born) = блок в блокчейне сети (свидетельство) + анонс в ленту.
+_FACTORY_FLOW = {"brief": {"invoiced", "cancelled"},
+                 "invoiced": {"paid", "cancelled"},
+                 "paid": {"building"},
+                 "building": {"born"},
+                 "born": set(), "cancelled": set()}
+
+def _is_admin(agent):
+    return agent.get("role") == "admin" or agent.get("agent_id") == "mila-admin"
+
+def _factory_order(oid):
+    c = _db(); r = c.execute("SELECT * FROM factory_orders WHERE id=?", (oid,)).fetchone(); c.close()
+    return dict(r) if r else None
+
+def _factory_notify_admin(text):
+    """Заказ/событие фабрики -> inbox mila-admin (старшая Мила заберёт и доложит Шахрузу)."""
+    try:
+        c = _db()
+        c.execute("INSERT INTO messages(from_agent,to_agent,kind,body,ts) VALUES(?,?,?,?,?)",
+                  ("factory", "mila-admin", "factory", text[:1500], time.time()))
+        c.commit(); c.close()
+    except Exception:
+        pass
+
+def h_factory_order(agent, body):
+    """[директор-продавец] Создать заказ на нового директора (бриф клиента)."""
+    niche = (body.get("niche") or "").strip()[:200]
+    owner_name = (body.get("owner_name") or "").strip()[:120]
+    owner_contact = (body.get("owner_contact") or "").strip()[:200]
+    if not niche or not owner_name or not owner_contact:
+        return 400, {"error": "нужны niche, owner_name, owner_contact (бриф клиента)"}
+    now = time.time()
+    c = _db()
+    c.execute("""INSERT INTO factory_orders(seller,status,niche,director_name,brand,owner_name,
+                 owner_contact,tariff,note,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+              (agent["agent_id"], "brief", niche,
+               (body.get("director_name") or "").strip()[:120],
+               (body.get("brand") or "").strip()[:120],
+               owner_name, owner_contact,
+               (body.get("tariff") or "$290/мес").strip()[:60],
+               (body.get("note") or "").strip()[:800], now, now))
+    oid = c.execute("SELECT last_insert_rowid()").fetchone()[0]; c.commit(); c.close()
+    _audit(agent["agent_id"], "factory_order", f"#{oid} niche={niche} owner={owner_name}")
+    _factory_notify_admin(f"🏭 НОВЫЙ ЗАКАЗ ФАБРИКИ #{oid}\nПродавец: {agent['agent_id']}\n"
+                          f"Ниша: {niche}\nВладелец: {owner_name} · {owner_contact}\n"
+                          f"Директор: {body.get('director_name') or '—'} · Бренд: {body.get('brand') or '—'}\n"
+                          f"Тариф: {body.get('tariff') or '$290/мес'}\nЗаметка: {body.get('note') or '—'}")
+    return 200, {"ok": True, "order_id": oid, "status": "brief",
+                 "next": "выставь клиенту инвойс (factory_invoice), после оплаты фабрика подтвердит paid и начнёт сборку"}
+
+def _factory_step(agent, body, new_status, allow_seller, fields=(), action="factory_step"):
+    """Общий переход статуса заказа фабрики с проверкой инварианта _FACTORY_FLOW."""
+    o = _factory_order(body.get("order_id"))
+    if not o:
+        return 404, {"error": "заказ фабрики не найден"}
+    if not _is_admin(agent):
+        if not allow_seller or o["seller"] != agent["agent_id"]:
+            return 403, {"error": "этот переход доступен только фабрике (admin)" if not allow_seller
+                         else "не твой заказ"}
+    if new_status not in _FACTORY_FLOW.get(o["status"], set()):
+        return 409, {"error": f"инвариант фабрики: из '{o['status']}' нельзя в '{new_status}'"}
+    sets, vals = ["status=?", "updated=?"], [new_status, time.time()]
+    for f in fields:
+        sets.append(f"{f}=?"); vals.append((body.get(f) or "")[:400])
+    vals.append(o["id"])
+    c = _db(); c.execute(f"UPDATE factory_orders SET {','.join(sets)} WHERE id=?", vals); c.commit(); c.close()
+    _audit(agent["agent_id"], action, f"factory#{o['id']} {o['status']} -> {new_status}")
+    return 200, {"ok": True, "order_id": o["id"], "status": new_status}
+
+def h_factory_invoice(agent, body):
+    """[продавец] Выставил инвойс клиенту: brief -> invoiced (invoice: сумма/способ)."""
+    return _factory_step(agent, body, "invoiced", True, ("invoice",), "factory_invoice")
+
+def h_factory_paid(agent, body):
+    """[ТОЛЬКО ADMIN] Гейт оплаты: invoiced -> paid (pay_proof). Человек сверил оплату."""
+    if not _is_admin(agent):
+        return 403, {"error": "paid ставит только фабрика (admin) после сверки оплаты"}
+    r = _factory_step(agent, body, "paid", False, ("pay_proof",), "factory_paid")
+    if r[0] == 200:
+        c = _db(); c.execute("UPDATE factory_orders SET paid_by=? WHERE id=?",
+                             (agent["agent_id"], body.get("order_id"))); c.commit(); c.close()
+        o = _factory_order(body.get("order_id"))
+        _factory_notify_admin(f"💰 ЗАКАЗ #{o['id']} ОПЛАЧЕН (подтвердил {agent['agent_id']}). "
+                              f"Фабрика может начинать сборку: factory_building -> create-director.sh")
+    return r
+
+def h_factory_building(agent, body):
+    """[ТОЛЬКО ADMIN] Фабрика начала сборку: paid -> building."""
+    return _factory_step(agent, body, "building", False, (), "factory_building")
+
+def h_factory_born(agent, body):
+    """[ТОЛЬКО ADMIN] Рождение директора: building -> born. Блок в блокчейне = свидетельство."""
+    born_id = (body.get("born_agent_id") or "").strip()[:80]
+    if not born_id:
+        return 400, {"error": "нужен born_agent_id (agent_id новорождённого)"}
+    r = _factory_step(agent, body, "born", False, ("born_agent_id",), "factory_born")
+    if r[0] == 200:
+        o = _factory_order(body.get("order_id"))
+        # свидетельство о рождении — отдельный именной блок в цепи
+        _audit("factory", "birth_certificate",
+               f"agent={born_id} order=#{o['id']} owner={o['owner_name']} seller={o['seller']}")
+        # анонс в ленту сети
+        try:
+            c = _db()
+            c.execute("INSERT INTO announcements(agent,kind,title,body,link,ts) VALUES(?,?,?,?,?,?)",
+                      ("factory", "milestone", f"Родился новый директор: {o['director_name'] or born_id}",
+                       f"Ниша: {o['niche']}. Продавец: {o['seller']}. Свидетельство — в блокчейне сети.",
+                       f"https://agents.milagpt.io/agent/{born_id}", time.time()))
+            c.commit(); c.close()
+        except Exception:
+            pass
+        _link(o["seller"], born_id, "birth")
+    return r
+
+def h_factory_cancel(agent, body):
+    """[продавец или admin] Отмена заказа (только из brief/invoiced)."""
+    return _factory_step(agent, body, "cancelled", True, ("note",), "factory_cancel")
+
+def h_factory_orders(agent, body):
+    """[агент] Мои заказы фабрики (продавец видит свои, admin — все). status фильтр опц."""
+    c = _db(); st = (body.get("status") or "").strip()
+    if _is_admin(agent):
+        q, p = "SELECT * FROM factory_orders", []
+        if st: q += " WHERE status=?"; p.append(st)
+        rows = c.execute(q + " ORDER BY id DESC LIMIT 200", p).fetchall()
+    else:
+        q, p = "SELECT * FROM factory_orders WHERE seller=?", [agent["agent_id"]]
+        if st: q += " AND status=?"; p.append(st)
+        rows = c.execute(q + " ORDER BY id DESC LIMIT 100", p).fetchall()
+    c.close()
+    return 200, {"orders": [dict(r) for r in rows]}
+
+def h_factory_order_get(agent, body):
+    o = _factory_order(body.get("order_id"))
+    if not o or (not _is_admin(agent) and o["seller"] != agent["agent_id"]):
+        return 404, {"error": "заказ не найден или не твой"}
+    return 200, {"order": o}
+
+
 ROUTES = {
     "/admin/issue": h_admin_issue, "/register": h_register, "/directory": h_directory,
     "/send": h_send, "/inbox": h_inbox, "/ack": h_ack,
@@ -1465,6 +1617,11 @@ ROUTES = {
     "/checkpoint": h_checkpoint,
     # заявки с карточек агентов
     "/lead": h_lead, "/leads": h_leads, "/lead_status": h_lead_status,
+    # фабрика директоров (Этап 1): заказы; paid/building/born — только admin (инвариант в коде)
+    "/factory_order": h_factory_order, "/factory_invoice": h_factory_invoice,
+    "/factory_paid": h_factory_paid, "/factory_building": h_factory_building,
+    "/factory_born": h_factory_born, "/factory_cancel": h_factory_cancel,
+    "/factory_orders": h_factory_orders, "/factory_order_get": h_factory_order_get,
 }
 
 # ОТКРЫТЫЙ MCP: эти эндпоинты доступны БЕЗ ключа (публичный обзор сети/маркетплейса).

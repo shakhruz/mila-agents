@@ -214,5 +214,58 @@ def market_reviews(agent_id: str) -> str:
     return "\n".join(out)
 
 
+# ---------- ФАБРИКА ДИРЕКТОРОВ: директор = ПРОДАВЕЦ (Этап 1) ----------
+# Заказ уходит в центральную очередь фабрики; оплату подтверждает только фабрика
+# (инвариант на сервере), сборку и рождение делает только фабрика.
+
+@mcp.tool()
+def factory_order(niche: str, owner_name: str, owner_contact: str,
+                  director_name: str = "", brand: str = "",
+                  tariff: str = "$290/мес", note: str = "") -> str:
+    """Заказать нового ИИ-директора для клиента (бриф). Ты — продавец: собери у клиента
+    нишу бизнеса, имя/бренд будущего директора, контакт владельца и тариф, затем вызови
+    этот инструмент. Дальше выставь инвойс (factory_invoice); сборка начнётся только
+    после подтверждения оплаты фабрикой."""
+    r = _call("/factory_order", {"niche": niche, "owner_name": owner_name,
+                                 "owner_contact": owner_contact, "director_name": director_name,
+                                 "brand": brand, "tariff": tariff, "note": note})
+    return _e(r) or (f"🏭 Заказ фабрики #{r.get('order_id')} создан (статус brief).\n"
+                     f"Следующий шаг: {r.get('next','')}")
+
+
+@mcp.tool()
+def factory_invoice(order_id: int, invoice: str) -> str:
+    """Отметить, что инвойс выставлен клиенту (сумма и способ оплаты). brief -> invoiced.
+    После оплаты клиентом сообщи владельцу/фабрике — оплату сверяет и подтверждает фабрика."""
+    r = _call("/factory_invoice", {"order_id": order_id, "invoice": invoice})
+    return _e(r) or f"🧾 Заказ #{order_id}: инвойс выставлен (invoiced). Ждём оплату клиента."
+
+
+@mcp.tool()
+def factory_orders(status: str = "") -> str:
+    """Мои заказы фабрики и их статусы (brief/invoiced/paid/building/born/cancelled)."""
+    r = _call("/factory_orders", {"status": status})
+    if _e(r): return _e(r)
+    rows = r.get("orders", [])
+    if not rows: return "Заказов фабрики пока нет."
+    icons = {"brief": "📝", "invoiced": "🧾", "paid": "💰", "building": "🏗️", "born": "🎉", "cancelled": "✖️"}
+    out = []
+    for o in rows[:20]:
+        out.append(f"{icons.get(o['status'],'•')} #{o['id']} [{o['status']}] {o.get('director_name') or o.get('niche','')}"
+                   f" · владелец {o.get('owner_name','')} · {o.get('tariff','')}")
+    return "\n".join(out)
+
+
+@mcp.tool()
+def factory_order_status(order_id: int) -> str:
+    """Статус конкретного заказа фабрики."""
+    r = _call("/factory_order_get", {"order_id": order_id})
+    if _e(r): return _e(r)
+    o = r.get("order", {})
+    return (f"#{o.get('id')} [{o.get('status')}] {o.get('director_name') or '—'} · ниша {o.get('niche')}\n"
+            f"Владелец: {o.get('owner_name')} · {o.get('owner_contact')} · тариф {o.get('tariff')}\n"
+            f"Инвойс: {o.get('invoice') or '—'} · Рождён: {o.get('born_agent_id') or '—'}")
+
+
 if __name__ == "__main__":
     mcp.run()
